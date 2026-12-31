@@ -17,10 +17,16 @@ Nibble keeps Harper's Apache 2.0 license (see `LICENSE`).
 - Nibble has its own name and settings, and never installs Harper's updates over itself.
 - A small local log records which apps worked. It never contains your text.
 
+## What 0.1.1 changes
+
+- The overlay never waits for another app to answer, so it should no longer freeze.
+- Clicking a highlight or a suggestion leaves the app you are writing in focused.
+
 ## Credits
 
 - Harper: Automattic and contributors
-- Overlay transparency, text box detection, stale highlights and the lock screen crash:
+- Overlay transparency, text box detection, stale highlights, non-blocking reads and the lock
+  screen crash:
   [hridyesh-gupta](https://github.com/hridyesh-gupta/harper)
 - The approach to placing highlights and typing corrections:
   [harper-win](https://github.com/1-underestimate/harper-win)

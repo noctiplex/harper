@@ -67,8 +67,12 @@ pub fn type_suggestion(
 
     // Clicking the popup put Harper's overlay in front.
     let target = HWND(window as *mut c_void);
-    let _ = unsafe { SetForegroundWindow(target) };
-    let _ = element.set_focus();
+    if !is_foreground(target) {
+        let _ = unsafe { SetForegroundWindow(target) };
+    }
+    if !element.has_keyboard_focus().unwrap_or(false) {
+        let _ = element.set_focus();
+    }
     if !wait_until(FOCUS_TIMEOUT, || is_foreground(target)) {
         return Err("the source window could not be brought to the front");
     }

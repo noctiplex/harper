@@ -69,6 +69,8 @@ impl Window {
         window.set_outer_position(PhysicalPosition::new(position.x, position.y));
         let _ = window.request_inner_size(PhysicalSize::new(size.width, size.height));
         window.set_cursor_hittest(false)?;
+        #[cfg(target_os = "windows")]
+        keep_clicks_from_activating(&window);
         let viewport_id = egui::ViewportId::from_hash_of(window.id());
 
         let egui_state = egui_winit::State::new(
@@ -247,4 +249,36 @@ fn wgpu_setup(event_loop: &ActiveEventLoop) -> WgpuSetup {
     }
 
     WgpuSetup::CreateNew(setup)
+}
+
+#[cfg(target_os = "windows")]
+fn keep_clicks_from_activating(window: &WinitWindow) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    unsafe extern "system" fn answer_mouse_activation(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+        let handle = HWND(handle.hwnd.get() as *mut _);
+        if !unsafe { SetWindowSubclass(handle, Some(answer_mouse_activation), 1, 0) }.as_bool() {
+            eprintln!("Unable to keep the overlay from taking focus");
+        }
+    }
 }
