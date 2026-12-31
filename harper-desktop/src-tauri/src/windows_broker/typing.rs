@@ -87,8 +87,7 @@ pub fn type_suggestion(
         return Err("the source window lost focus");
     }
 
-    send(&inputs_for(&edit));
-    Ok(())
+    send(&inputs_for(&edit))
 }
 
 /// Plans the edit for an exact selection of `flagged`.
@@ -127,7 +126,7 @@ fn is_foreground(window: HWND) -> bool {
     unsafe { GetForegroundWindow() == window }
 }
 
-fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if condition() {
@@ -173,15 +172,12 @@ fn key_input(key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn send(inputs: &[INPUT]) {
-    // One batch, so the person's own keystrokes cannot land in the middle.
+fn send(inputs: &[INPUT]) -> Result<(), &'static str> {
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        eprintln!(
-            "Windows accepted {sent} of {} key events for a suggestion",
-            inputs.len()
-        );
+    if sent == 0 {
+        return Err("Windows refused the typed text");
     }
+    Ok(())
 }
 
 #[cfg(test)]

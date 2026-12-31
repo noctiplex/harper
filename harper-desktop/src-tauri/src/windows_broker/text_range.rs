@@ -8,10 +8,13 @@
 //! The idea of probing several counting schemes comes from the `harper-win` fork
 //! (<https://github.com/1-underestimate/harper-win>, Apache-2.0).
 
+use std::time::{Duration, Instant};
+
 use harper_core::Span;
 use uiautomation::Result;
 use uiautomation::patterns::{UITextPattern, UITextRange};
 use uiautomation::types::{TextPatternRangeEndpoint, TextUnit};
+use windows::Win32::UI::Accessibility::IUIAutomationTextRange;
 
 /// How many neighbouring characters must also match before a position is trusted.
 const CONTEXT_CHARS: usize = 12;
@@ -37,6 +40,7 @@ pub struct SpanLocator<'a> {
     chars: Vec<char>,
     /// The scheme that worked last. An app is consistent, so it is tried first.
     preferred_scheme: usize,
+    search_until: Option<Instant>,
 }
 
 impl<'a> SpanLocator<'a> {
@@ -46,6 +50,14 @@ impl<'a> SpanLocator<'a> {
             text,
             chars: text.chars().collect(),
             preferred_scheme: 0,
+            search_until: None,
+        }
+    }
+
+    pub fn with_search_limit(self, limit: Duration) -> Self {
+        Self {
+            search_until: Some(Instant::now() + limit),
+            ..self
         }
     }
 
@@ -90,6 +102,12 @@ impl<'a> SpanLocator<'a> {
         }
 
         self.locate_by_search(span, &expected)
+            .filter(|range| surroundings_read_as(range, span, context, &expected_context))
+    }
+
+    fn is_out_of_time(&self) -> bool {
+        self.search_until
+            .is_some_and(|until| Instant::now() >= until)
     }
 
     fn reads_as(&self, (start, len): (usize, usize), expected: &str) -> bool {
@@ -122,12 +140,15 @@ impl<'a> SpanLocator<'a> {
     /// Asks the app to find the text itself, stepping to the same occurrence Harper flagged.
     fn locate_by_search(&self, span: Span<char>, expected: &str) -> Option<UITextRange> {
         let occurrence = occurrence_index(self.text, &self.chars, span, expected)?;
-        if occurrence >= MAX_OCCURRENCES {
+        if occurrence >= MAX_OCCURRENCES || self.is_out_of_time() {
             return None;
         }
 
         let remaining = self.pattern.get_document_range().ok()?;
         for _ in 0..occurrence {
+            if self.is_out_of_time() {
+                return None;
+            }
             let skipped = remaining.find_text(expected, false, false).ok()?;
             remaining
                 .move_endpoint_by_range(
@@ -145,6 +166,35 @@ impl<'a> SpanLocator<'a> {
 
 pub fn range_reads_as(range: &UITextRange, expected: &str) -> bool {
     range.get_text(-1).is_ok_and(|text| text == expected)
+}
+
+fn surroundings_read_as(
+    range: &UITextRange,
+    span: Span<char>,
+    context: Span<char>,
+    expected: &str,
+) -> bool {
+    let raw: &IUIAutomationTextRange = range.as_ref();
+    let Ok(widened) = (unsafe { raw.Clone() }).map(UITextRange::from) else {
+        return false;
+    };
+    let before = span.start - context.start;
+    let after = context.end - span.end;
+
+    widened
+        .move_endpoint_by_unit(
+            TextPatternRangeEndpoint::Start,
+            TextUnit::Character,
+            -(before as i32),
+        )
+        .and_then(|_| {
+            widened.move_endpoint_by_unit(
+                TextPatternRangeEndpoint::End,
+                TextUnit::Character,
+                after as i32,
+            )
+        })
+        .is_ok_and(|_| range_reads_as(&widened, expected))
 }
 
 /// `span` widened by a few characters each way, without crossing a line break.

@@ -1,11 +1,13 @@
 use std::iter::once;
+use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::time::{Duration, Instant};
 
 use crate::rect::Rect;
 use crate::windows_broker::diagnostics;
 use crate::windows_broker::get_focused_monitor_scale;
 use crate::windows_broker::text_range::SpanLocator;
-use crate::windows_broker::typing::type_suggestion;
+use crate::windows_broker::typing::{type_suggestion, wait_until};
 use harper_core::{Span, linting::Suggestion};
 use is_macro::Is;
 use uiautomation::types::{ControlType, Handle, TreeScope, UIProperty};
@@ -18,6 +20,9 @@ use uiautomation::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::IUIAutomationTextRange;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+const SEARCH_LIMIT: Duration = Duration::from_millis(150);
+const SLOW_READ: Duration = Duration::from_millis(300);
 
 /// Information about a worker thread.
 struct WorkerData {
@@ -35,6 +40,7 @@ struct ApplySuggestionRequest {
 
 #[derive(Debug, Is)]
 enum JobArgument {
+    Apply(ApplySuggestionRequest),
     Span(Span<char>),
     Window(isize),
     Text(String),
@@ -45,6 +51,7 @@ enum JobArgument {
 enum JobResult {
     String(String),
     GroupedRects(Vec<Vec<Rect>>),
+    Applied,
     Err,
 }
 
@@ -56,6 +63,7 @@ type WorkerJob = fn(&UIAutomation, Vec<JobArgument>) -> JobResult;
 enum InFlight {
     Text,
     Rects,
+    Apply,
     /// The caller lost interest, for example because the focused window changed. The result is
     /// thrown away when it arrives.
     Discarded,
@@ -88,6 +96,7 @@ pub struct AutomationService {
     last_focused_window: Option<isize>,
     /// The job currently running on the worker, if any.
     in_flight: Option<InFlight>,
+    pending_apply: Option<ApplySuggestionRequest>,
 }
 
 impl AutomationService {
@@ -96,6 +105,7 @@ impl AutomationService {
             last_focused_window: None,
             worker_data: None,
             in_flight: None,
+            pending_apply: None,
         };
 
         output.start_worker_thread();
@@ -115,7 +125,9 @@ impl AutomationService {
             // `recv` sleeps until a job arrives and fails once the service, and with it the
             // sending side of the channel, has been dropped.
             while let Ok((job, arguments)) = job_receiver.recv() {
-                let result = job(&automation, arguments);
+                let result =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| job(&automation, arguments)))
+                        .unwrap_or(JobResult::Err);
 
                 // Stop the thread if the other side of the channel has been closed (or dropped).
                 if result_sender.send(result).is_err() {
@@ -167,7 +179,11 @@ impl AutomationService {
     /// Collects the running job's result if it has finished, without waiting.
     pub fn poll(&mut self) -> ReadStep {
         let Some(kind) = self.in_flight else {
-            return ReadStep::Idle;
+            return if self.start_pending_apply() {
+                ReadStep::Pending
+            } else {
+                ReadStep::Idle
+            };
         };
         let Some(worker_data) = self.worker_data.as_ref() else {
             self.in_flight = None;
@@ -182,7 +198,11 @@ impl AutomationService {
             }
             Ok(result) => {
                 self.in_flight = None;
+                if self.start_pending_apply() {
+                    return ReadStep::Pending;
+                }
                 match (kind, result) {
+                    (InFlight::Apply, _) => ReadStep::Idle,
                     (InFlight::Discarded, _) => ReadStep::Idle,
                     (InFlight::Text, JobResult::String(text)) => ReadStep::Text(text),
                     (InFlight::Rects, JobResult::GroupedRects(rects)) => ReadStep::Rects(rects),
@@ -194,15 +214,11 @@ impl AutomationService {
 
     /// Marks the running job's result as unwanted, for example after the focused window changed.
     pub fn discard_pending(&mut self) {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() && !matches!(self.in_flight, Some(InFlight::Apply)) {
             self.in_flight = Some(InFlight::Discarded);
         }
     }
 
-    /// Applies a suggestion in the window it came from, without waiting for the result.
-    ///
-    /// The overlay's event loop has to keep running while focus returns to the source window, so
-    /// this happens on a thread of its own.
     pub fn apply_suggestion(
         &mut self,
         expected_text: String,
@@ -210,26 +226,32 @@ impl AutomationService {
         suggestion: Suggestion,
     ) {
         let Some(window) = self.resolve_focused_window() else {
+            diagnostics::note_event("apply", "no source window");
             return;
         };
+        diagnostics::note(window, "apply", "requested");
 
-        let request = ApplySuggestionRequest {
+        self.pending_apply = Some(ApplySuggestionRequest {
             window,
             expected_text,
             span,
             suggestion,
-        };
-
-        std::thread::spawn(move || match UIAutomation::new() {
-            Ok(automation) => match apply_suggestion_in_app(&automation, &request) {
-                Ok(method) => diagnostics::note(request.window, "apply", method),
-                Err(error) => {
-                    eprintln!("Unable to apply Windows suggestion: {error}");
-                    diagnostics::note(request.window, "apply", &format!("failed: {error}"));
-                }
-            },
-            Err(error) => eprintln!("Unable to start Windows UI Automation: {error}"),
         });
+        self.start_pending_apply();
+    }
+
+    fn start_pending_apply(&mut self) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        let Some(request) = self.pending_apply.take() else {
+            return false;
+        };
+        self.start_job(
+            InFlight::Apply,
+            apply_suggestion_job,
+            vec![JobArgument::Apply(request)],
+        )
     }
 
     /// Starts computing the bounding boxes of `spans` within the focused element holding `text`.
@@ -273,6 +295,20 @@ impl Drop for AutomationService {
     }
 }
 
+fn apply_suggestion_job(automation: &UIAutomation, mut arguments: Vec<JobArgument>) -> JobResult {
+    let Some(JobArgument::Apply(request)) = arguments.pop() else {
+        return JobResult::Err;
+    };
+
+    diagnostics::note(request.window, "apply", "started");
+    let outcome = match apply_suggestion_in_app(automation, &request) {
+        Ok(method) => method.to_owned(),
+        Err(error) => format!("failed: {error}"),
+    };
+    diagnostics::note(request.window, "apply", &outcome);
+    JobResult::Applied
+}
+
 /// Applies `request` and returns how, or why it could not be applied.
 fn apply_suggestion_in_app(
     automation: &UIAutomation,
@@ -288,20 +324,33 @@ fn apply_suggestion_in_app(
         &request.suggestion,
     )?;
 
-    let Err(typing_error) = type_suggestion(
+    let typing_error = match type_suggestion(
         request.window,
         &element,
         &current_text,
         request.span,
         &request.suggestion,
-    ) else {
-        return Ok("typed over the selection");
+    ) {
+        Ok(()) if text_changes_from(&element, &current_text) => {
+            return Ok("typed over the selection");
+        }
+        Ok(()) => "typing had no effect",
+        Err(error) => error,
     };
 
-    // Nothing has been typed at this point, so the edit cannot be applied twice.
     replace_value(&element, &updated_text)
-        .map(|()| "replaced the whole value")
-        .map_err(|value_error| format!("{typing_error}; {value_error}"))
+        .map_err(|value_error| format!("{typing_error}; {value_error}"))?;
+    if text_changes_from(&element, &current_text) {
+        Ok("replaced the whole value")
+    } else {
+        Err(format!("{typing_error}; replacing the value had no effect"))
+    }
+}
+
+fn text_changes_from(element: &UIElement, original: &str) -> bool {
+    wait_until(Duration::from_millis(1000), || {
+        get_text(element).is_ok_and(|text| text != original)
+    })
 }
 
 /// Replaces the element's whole text, for simple fields that cannot select text.
@@ -572,46 +621,70 @@ fn get_bounding_rect_job(automation: &UIAutomation, arguments: Vec<JobArgument>)
 
     let effective_monitor_scale = get_focused_monitor_scale();
     let bounds = text_element.get_bounding_rectangle().ok();
-    let mut locator = SpanLocator::new(&pattern, expected_text);
+    let started = Instant::now();
+    let mut locator = SpanLocator::new(&pattern, expected_text).with_search_limit(SEARCH_LIMIT);
 
     let mut rects = Vec::with_capacity(arguments.len().saturating_sub(2));
-    let mut unplaced = 0;
+    let mut not_found = 0;
+    let mut off_screen = 0;
+    let mut anchor = None;
 
     for argument in &arguments[2..] {
         let JobArgument::Span(span) = argument else {
             return JobResult::Err;
         };
 
-        // A lint without a trustworthy position is left out. Drawing it anyway would put a
-        // highlight over unrelated words, and failing the whole batch would hide the others.
-        let found: Vec<Rect> = locator
-            .locate(*span)
-            .and_then(|range| bounding_rectangles(&range).ok())
+        let Some(range) = locator.locate(*span) else {
+            not_found += 1;
+            rects.push(Vec::new());
+            continue;
+        };
+
+        let found: Vec<_> = bounding_rectangles(&range)
             .unwrap_or_default()
             .into_iter()
             .filter(|rect| is_drawable(*rect, bounds.as_ref()))
-            .map(|(x, y, w, h)| {
-                Rect::new(
-                    x / effective_monitor_scale,
-                    y / effective_monitor_scale,
-                    w / effective_monitor_scale,
-                    h / effective_monitor_scale,
-                )
-            })
             .collect();
-
         if found.is_empty() {
-            unplaced += 1;
+            off_screen += 1;
+        } else if anchor.is_none() {
+            anchor = Some((range, found[0]));
         }
-        rects.push(found);
+
+        rects.push(
+            found
+                .into_iter()
+                .map(|(x, y, w, h)| {
+                    Rect::new(
+                        x / effective_monitor_scale,
+                        y / effective_monitor_scale,
+                        w / effective_monitor_scale,
+                        h / effective_monitor_scale,
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    let moved = anchor.is_some_and(|(range, before)| {
+        bounding_rectangles(&range).is_ok_and(|now| now.first() != Some(&before))
+    });
+    if moved {
+        rects.iter_mut().for_each(Vec::clear);
     }
 
     diagnostics::note(
         *window,
         "underline",
         &format!(
-            "{} problems, {unplaced} off-screen or not placed, {} ({})",
+            "{} problems, {not_found} not found, {off_screen} off-screen{}{}, {} ({})",
             rects.len(),
+            if moved { ", text was moving" } else { "" },
+            if started.elapsed() > SLOW_READ {
+                ", slow"
+            } else {
+                ""
+            },
             text_element
                 .get_control_type()
                 .map_or_else(|_| "unknown control".into(), |kind| format!("{kind:?}")),
@@ -663,7 +736,6 @@ fn focused_window() -> Option<(isize, u32)> {
 mod tests {
     use super::*;
     use std::thread::sleep;
-    use std::time::{Duration, Instant};
 
     fn slow_job(_: &UIAutomation, _: Vec<JobArgument>) -> JobResult {
         sleep(Duration::from_millis(1500));

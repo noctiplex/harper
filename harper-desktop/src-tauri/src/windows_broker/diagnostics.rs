@@ -37,6 +37,20 @@ pub fn note(window: isize, kind: &'static str, message: &str) {
     write_line(&format!("{app} | {kind} | {message}"));
 }
 
+pub fn note_event(kind: &'static str, message: &str) {
+    write_line(&format!("overlay | {kind} | {message}"));
+}
+
+pub fn record_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if let Some(place) = panic.location() {
+            note_event("panic", &format!("{}:{}", place.file(), place.line()));
+        }
+        previous(panic);
+    }));
+}
+
 fn write_line(line: &str) {
     let Some(folder) = Config::folder_path() else {
         return;

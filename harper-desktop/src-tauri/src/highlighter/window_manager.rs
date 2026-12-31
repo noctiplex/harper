@@ -312,6 +312,8 @@ impl WindowManagerApp {
             return;
         };
 
+        #[cfg(target_os = "windows")]
+        crate::windows_broker::diagnostics::note_event("popup", "highlight clicked");
         self.render_state.set_highlighted_lint(Some(index));
         self.request_redraws();
     }
@@ -460,9 +462,13 @@ impl ApplicationHandler for WindowManagerApp {
 
             if should_render {
                 self.repaints.cancel(window_id);
-                let repaint_delay = window.render(&mut self.render_state, &screen_rects, index);
-                self.repaints
-                    .request(window_id, Instant::now(), repaint_delay);
+                let has_content = self.render_state.has_content_in(screen_rects[index]);
+                if window.show_for_content(has_content) {
+                    let repaint_delay = window.render(&mut self.render_state, &screen_rects, index);
+                    self.repaints
+                        .request(window_id, Instant::now(), repaint_delay);
+                }
+                window.hide_without_content(has_content);
             }
         }
 

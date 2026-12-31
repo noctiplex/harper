@@ -22,6 +22,15 @@ Nibble keeps Harper's Apache 2.0 license (see `LICENSE`).
 - The overlay never waits for another app to answer, so it should no longer freeze.
 - Clicking a highlight or a suggestion leaves the app you are writing in focused.
 
+## What 0.1.2 changes
+
+- Suggestions react when the mouse button goes down, and corrections run on the thread that already
+  reads the app. If typing has no effect, simple text fields get their whole value replaced.
+- Each monitor's overlay is hidden while it has nothing to show.
+- Highlights are hidden while text is moving, and repeated words need matching surroundings.
+- The settings process no longer loads the dictionary and every rule, which saves about 100 MB.
+- The log records each step of a correction. It still never contains your text.
+
 ## Credits
 
 - Harper: Automattic and contributors

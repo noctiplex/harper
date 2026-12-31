@@ -285,7 +285,9 @@ fn render_suggestion_list(
             selected == index,
         );
 
-        if row.clicked() {
+        let pressed =
+            row.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_pressed());
+        if row.clicked() || pressed {
             *action = Some(LintCardAction::ApplySuggestion(suggestion.clone()));
         } else if row.hovered() {
             *action = Some(LintCardAction::HoverSuggestion(index));

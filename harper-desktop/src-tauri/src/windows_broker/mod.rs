@@ -29,7 +29,7 @@ use windows::core::{PWSTR, Result as WindowsResult};
 use wintheon::file::{IconSize, Priority};
 use wintheon::gather::Gatherer;
 mod automation_service;
-mod diagnostics;
+pub mod diagnostics;
 mod text_range;
 mod typing;
 

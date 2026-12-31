@@ -6,9 +6,7 @@ use std::sync::OnceLock;
 use hashbrown::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::LintGroup;
-use crate::Dialect;
-use crate::spell::MutableDictionary;
+use super::StructuredConfig;
 
 fn ser_ordered<S>(map: &HashMap<String, Option<bool>>, ser: S) -> Result<S::Ok, S::Error>
 where
@@ -26,7 +24,7 @@ where
     Ok(ordered.into_iter().collect())
 }
 
-/// The rule-level configuration for a [`LintGroup`].
+/// The rule-level configuration for a [`LintGroup`](super::LintGroup).
 /// Previously named `LintGroupConfig`.
 /// Each child linter can be enabled, disabled, or set to a curated value.
 /// So named because it represents the structure of a [`LintGroup`] exactly: it's flat.
@@ -44,10 +42,9 @@ impl FlatConfig {
 
         CURATED
             .get_or_init(|| {
-                // The Dictionary and Dialect do not matter, we're just after the config.
-                let group =
-                    LintGroup::new_curated(MutableDictionary::new().into(), Dialect::American);
-                group.config
+                StructuredConfig::curated()
+                    .to_flat_config()
+                    .expect("the bundled default configuration is valid")
             })
             .clone()
     }

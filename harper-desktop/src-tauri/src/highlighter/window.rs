@@ -30,6 +30,7 @@ pub struct Window {
     egui_state: egui_winit::State,
     painter: Painter,
     viewport_id: egui::ViewportId,
+    cloaked: bool,
 }
 
 impl Window {
@@ -97,13 +98,28 @@ impl Window {
             .set_window(viewport_id, Some(window.clone()))
             .await?;
         window.request_redraw();
+        let cloaked = set_cloaked(&window, true);
 
         Ok(Self {
             inner: window,
             egui_state,
             painter,
             viewport_id,
+            cloaked,
         })
+    }
+
+    pub fn show_for_content(&mut self, has_content: bool) -> bool {
+        if has_content && self.cloaked {
+            self.cloaked = !set_cloaked(&self.inner, false);
+        }
+        !self.cloaked
+    }
+
+    pub fn hide_without_content(&mut self, has_content: bool) {
+        if !has_content && !self.cloaked {
+            self.cloaked = set_cloaked(&self.inner, true);
+        }
     }
 
     pub fn id(&self) -> WindowId {
@@ -281,4 +297,32 @@ fn keep_clicks_from_activating(window: &WinitWindow) {
             eprintln!("Unable to keep the overlay from taking focus");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn set_cloaked(window: &WinitWindow, cloaked: bool) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows::core::BOOL;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return false;
+    };
+    let value = BOOL::from(cloaked);
+    unsafe {
+        DwmSetWindowAttribute(
+            HWND(handle.hwnd.get() as *mut _),
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_cloaked(_window: &WinitWindow, _cloaked: bool) -> bool {
+    false
 }

@@ -143,6 +143,12 @@ impl RenderState {
         changed || popup_before != (self.highlighted_lint, self.shown_suggestion)
     }
 
+    pub fn has_content_in(&self, window_rect: egui::Rect) -> bool {
+        self.lints()
+            .iter()
+            .any(|lint| rect_bounds(&lint.rect).intersects(window_rect))
+    }
+
     fn lints(&self) -> &[ActionableLint] {
         self.last_lints.as_deref().unwrap_or_default()
     }
@@ -296,6 +302,8 @@ impl RenderState {
                     self.shown_suggestion = Some(suggestion);
                 }
                 Some(LintCardAction::ApplySuggestion(suggestion)) => {
+                    #[cfg(target_os = "windows")]
+                    crate::windows_broker::diagnostics::note_event("popup", "suggestion clicked");
                     if let Some(actionable_lint) = self
                         .last_lints
                         .as_mut()

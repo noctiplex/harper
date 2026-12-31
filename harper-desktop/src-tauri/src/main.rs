@@ -249,6 +249,9 @@ pub fn popup_debug() {
 /// Run as a highlighter process.
 /// Can configure whether to run standalone, or with a parent Tauri process
 pub fn run_highlighter(has_parent: bool) {
+    #[cfg(target_os = "windows")]
+    windows_broker::diagnostics::record_panics();
+
     let client = Arc::new(StdMutex::new(Client::current_process()));
     let sync_runtime = Arc::new(
         Builder::new_current_thread()
