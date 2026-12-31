@@ -4,17 +4,18 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use crate::rect::Rect;
+use crate::windows_broker::diagnostics;
 use crate::windows_broker::get_focused_monitor_scale;
+use crate::windows_broker::text_range::SpanLocator;
+use crate::windows_broker::typing::type_suggestion;
 use harper_core::{Span, linting::Suggestion};
 use is_macro::Is;
-use uiautomation::types::{
-    ControlType, Handle, TextPatternRangeEndpoint, TextUnit, TreeScope, UIProperty,
-};
+use uiautomation::types::{ControlType, Handle, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use uiautomation::{
     UIAutomation, UIElement,
     core::UICondition,
-    patterns::{UITextPattern, UIValuePattern},
+    patterns::{UITextPattern, UITextRange, UIValuePattern},
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::IUIAutomationTextRange;
@@ -39,13 +40,11 @@ enum JobArgument {
     Span(Span<char>),
     Window(isize),
     Text(String),
-    ApplySuggestion(ApplySuggestionRequest),
 }
 
 /// The result of a job run by the worker thread.
 #[derive(Debug, Is)]
 enum JobResult {
-    None,
     String(String),
     GroupedRects(Vec<Vec<Rect>>),
     Err,
@@ -136,6 +135,10 @@ impl AutomationService {
         }
     }
 
+    /// Applies a suggestion in the window it came from, without waiting for the result.
+    ///
+    /// The overlay's event loop has to keep running while focus returns to the source window, so
+    /// this happens on a thread of its own.
     pub fn apply_suggestion(
         &mut self,
         expected_text: String,
@@ -153,10 +156,16 @@ impl AutomationService {
             suggestion,
         };
 
-        let _ = self.run_worker_job(
-            apply_suggestion_job,
-            vec![JobArgument::ApplySuggestion(request)],
-        );
+        std::thread::spawn(move || match UIAutomation::new() {
+            Ok(automation) => match apply_suggestion_in_app(&automation, &request) {
+                Ok(method) => diagnostics::note(request.window, "apply", method),
+                Err(error) => {
+                    eprintln!("Unable to apply Windows suggestion: {error}");
+                    diagnostics::note(request.window, "apply", &format!("failed: {error}"));
+                }
+            },
+            Err(error) => eprintln!("Unable to start Windows UI Automation: {error}"),
+        });
     }
 
     /// Pass a collection of text spans to the worker and have it compute the associated bounding boxes for each span.
@@ -203,64 +212,58 @@ impl Drop for AutomationService {
     }
 }
 
-fn apply_suggestion_job(automation: &UIAutomation, mut arguments: Vec<JobArgument>) -> JobResult {
-    let Some(JobArgument::ApplySuggestion(request)) = arguments.pop() else {
-        return JobResult::Err;
-    };
-
-    if !arguments.is_empty() {
-        return JobResult::Err;
-    }
-
-    let Ok(element) =
-        text_element_for_window(automation, request.window, Some(&request.expected_text))
-    else {
-        eprintln!(
-            "Unable to apply Windows suggestion: the source text element is no longer available"
-        );
-        return JobResult::None;
-    };
-
-    let Ok(current_text) = get_text(&element) else {
-        eprintln!("Unable to apply Windows suggestion: the source text can no longer be read");
-        return JobResult::None;
-    };
-
-    let updated_text = match apply_suggestion_to_text(
+/// Applies `request` and returns how, or why it could not be applied.
+fn apply_suggestion_in_app(
+    automation: &UIAutomation,
+    request: &ApplySuggestionRequest,
+) -> std::result::Result<&'static str, String> {
+    let element = text_element_for_window(automation, request.window, Some(&request.expected_text))
+        .map_err(|_| "the source text element is no longer available")?;
+    let current_text = get_text(&element).map_err(|_| "the source text can no longer be read")?;
+    let updated_text = apply_suggestion_to_text(
         &current_text,
         &request.expected_text,
         request.span,
         &request.suggestion,
-    ) {
-        Ok(updated_text) => updated_text,
-        Err(error) => {
-            eprintln!("Unable to apply Windows suggestion: {error}");
-            return JobResult::None;
-        }
+    )?;
+
+    let Err(typing_error) = type_suggestion(
+        request.window,
+        &element,
+        &current_text,
+        request.span,
+        &request.suggestion,
+    ) else {
+        return Ok("typed over the selection");
     };
 
-    let Ok(value_pattern) = element.get_pattern::<UIValuePattern>() else {
-        eprintln!(
-            "Unable to apply Windows suggestion: the text element has no writable value pattern"
-        );
-        return JobResult::None;
-    };
+    // Nothing has been typed at this point, so the edit cannot be applied twice.
+    replace_value(&element, &updated_text)
+        .map(|()| "replaced the whole value")
+        .map_err(|value_error| format!("{typing_error}; {value_error}"))
+}
 
-    match value_pattern.is_readonly() {
-        Ok(true) => {
-            eprintln!("Unable to apply Windows suggestion: the text element is read-only");
-        }
-        Ok(false) => {
-            if let Err(error) = value_pattern.set_value(&updated_text) {
-                eprintln!("Unable to apply Windows suggestion: {error}");
-            }
-        }
-        Err(error) => {
-            eprintln!("Unable to determine whether the Windows text element is writable: {error}");
-        }
+/// Replaces the element's whole text, for simple fields that cannot select text.
+fn replace_value(element: &UIElement, updated_text: &str) -> std::result::Result<(), String> {
+    // Editors in Chromium and Electron apps keep their own document. Overwriting what they display
+    // can drop formatting or break the text box.
+    if element.get_framework_id().is_ok_and(|id| id == "Chrome") {
+        return Err("replacing the whole value is unsafe in this app".into());
     }
 
-    JobResult::None
+    let value_pattern = element
+        .get_pattern::<UIValuePattern>()
+        .map_err(|_| "the text element has no writable value pattern")?;
+
+    match value_pattern.is_readonly() {
+        Ok(true) => Err("the text element is read-only".into()),
+        Ok(false) => value_pattern
+            .set_value(updated_text)
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(format!(
+            "could not tell whether the text is writable: {error}"
+        )),
+    }
 }
 
 fn apply_suggestion_to_text(
@@ -413,37 +416,7 @@ impl Drop for OwnedSafeArray {
     }
 }
 
-fn bounding_rectangles_for_span(
-    element: &UIElement,
-    start: i32,
-    len: i32,
-) -> Result<Vec<(f64, f64, f64, f64)>> {
-    if start < 0 || len < 0 {
-        return Err(Error::new(
-            uiautomation::errors::ERR_INVALID_ARG,
-            "start and len must be non-negative",
-        ));
-    }
-
-    let pattern: UITextPattern = element.get_pattern()?;
-    let range = pattern.get_document_range()?;
-
-    range.move_endpoint_by_range(
-        TextPatternRangeEndpoint::End,
-        &range,
-        TextPatternRangeEndpoint::Start,
-    )?;
-
-    range.move_endpoint_by_unit(TextPatternRangeEndpoint::Start, TextUnit::Character, start)?;
-
-    range.move_endpoint_by_range(
-        TextPatternRangeEndpoint::End,
-        &range,
-        TextPatternRangeEndpoint::Start,
-    )?;
-
-    range.move_endpoint_by_unit(TextPatternRangeEndpoint::End, TextUnit::Character, len)?;
-
+fn bounding_rectangles(range: &UITextRange) -> Result<Vec<(f64, f64, f64, f64)>> {
     let raw: &IUIAutomationTextRange = range.as_ref();
     let array = OwnedSafeArray(unsafe { raw.GetBoundingRectangles()? });
 
@@ -530,35 +503,81 @@ fn get_bounding_rect_job(automation: &UIAutomation, arguments: Vec<JobArgument>)
         return JobResult::Err;
     };
 
+    let Ok(pattern) = text_element.get_pattern::<UITextPattern>() else {
+        return JobResult::Err;
+    };
+
     let effective_monitor_scale = get_focused_monitor_scale();
+    let bounds = text_element.get_bounding_rectangle().ok();
+    let mut locator = SpanLocator::new(&pattern, expected_text);
 
     let mut rects = Vec::with_capacity(arguments.len().saturating_sub(2));
+    let mut unplaced = 0;
 
-    for span in arguments.into_iter().skip(2) {
-        let span = span.expect_span();
-
-        let Ok(found_rects) =
-            bounding_rectangles_for_span(&text_element, span.start as i32, span.len() as i32)
-        else {
+    for argument in &arguments[2..] {
+        let JobArgument::Span(span) = argument else {
             return JobResult::Err;
         };
 
-        rects.push(
-            found_rects
-                .iter()
-                .map(|(x, y, w, h)| {
-                    Rect::new(
-                        *x / effective_monitor_scale,
-                        *y / effective_monitor_scale,
-                        *w / effective_monitor_scale,
-                        *h / effective_monitor_scale,
-                    )
-                })
-                .collect(),
-        );
+        // A lint without a trustworthy position is left out. Drawing it anyway would put a
+        // highlight over unrelated words, and failing the whole batch would hide the others.
+        let found: Vec<Rect> = locator
+            .locate(*span)
+            .and_then(|range| bounding_rectangles(&range).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rect| is_drawable(*rect, bounds.as_ref()))
+            .map(|(x, y, w, h)| {
+                Rect::new(
+                    x / effective_monitor_scale,
+                    y / effective_monitor_scale,
+                    w / effective_monitor_scale,
+                    h / effective_monitor_scale,
+                )
+            })
+            .collect();
+
+        if found.is_empty() {
+            unplaced += 1;
+        }
+        rects.push(found);
     }
 
+    diagnostics::note(
+        *window,
+        "underline",
+        &format!(
+            "{} problems, {unplaced} off-screen or not placed, {} ({})",
+            rects.len(),
+            text_element
+                .get_control_type()
+                .map_or_else(|_| "unknown control".into(), |kind| format!("{kind:?}")),
+            text_element.get_framework_id().unwrap_or_default(),
+        ),
+    );
+
     JobResult::GroupedRects(rects)
+}
+
+/// Whether a rectangle has a size and touches the text element it is supposed to be in.
+fn is_drawable(
+    (x, y, width, height): (f64, f64, f64, f64),
+    bounds: Option<&uiautomation::types::Rect>,
+) -> bool {
+    if width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+
+    // Some providers report no bounds of their own. The range itself was still verified.
+    let Some(bounds) = bounds.filter(|bounds| bounds.get_width() > 0 && bounds.get_height() > 0)
+    else {
+        return true;
+    };
+
+    x < f64::from(bounds.get_right())
+        && x + width > f64::from(bounds.get_left())
+        && y < f64::from(bounds.get_bottom())
+        && y + height > f64::from(bounds.get_top())
 }
 
 fn focused_window() -> Option<(isize, u32)> {

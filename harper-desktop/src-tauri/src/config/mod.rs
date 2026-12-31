@@ -86,11 +86,7 @@ impl Config {
         if bundle_id.is_empty() {
             return false;
         }
-        if let Some(integration) = self
-            .integrations
-            .iter()
-            .find(|item| item.bundle_id == bundle_id)
-        {
+        if let Some(integration) = Integration::find(&self.integrations, bundle_id) {
             return integration.enabled;
         }
         if !self.auto_enable_new_apps || PlatformBroker::is_harper_desktop(bundle_id) {
@@ -240,8 +236,31 @@ impl Config {
     }
 
     #[allow(dead_code)]
-    fn folder_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|path| path.join("harper-desktop"))
+    pub fn folder_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|path| path.join("nibble"))
+    }
+
+    /// Copies an existing Harper Desktop setup the first time Nibble runs.
+    ///
+    /// The two apps keep separate settings from then on, and Harper's own files are not changed.
+    pub fn adopt_harper_settings() -> Result<(), Error> {
+        let folder = Self::folder_path().ok_or(Error::ConfigDirUnavailable)?;
+        let harper_folder = dirs::config_dir()
+            .ok_or(Error::ConfigDirUnavailable)?
+            .join("harper-desktop");
+        if folder.exists() || !harper_folder.join("config.json").exists() {
+            return Ok(());
+        }
+
+        fs::create_dir_all(&folder)?;
+        // The settings file goes last. Its presence is what marks a first launch as done.
+        for name in ["dictionary.txt", "config.json"] {
+            let source = harper_folder.join(name);
+            if source.exists() {
+                fs::copy(source, folder.join(name))?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -562,14 +581,11 @@ mod tests {
     }
 
     #[test]
-    fn main_path_points_to_harper_desktop_config_file() {
+    fn main_path_points_to_nibble_config_file() {
         let path = Config::main_path().unwrap();
 
         assert_eq!(path.file_name().unwrap(), "config.json");
-        assert_eq!(
-            path.parent().unwrap().file_name().unwrap(),
-            "harper-desktop"
-        );
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), "nibble");
     }
 
     #[test]
@@ -581,13 +597,10 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_path_points_to_harper_desktop_dictionary_file() {
+    fn dictionary_path_points_to_nibble_dictionary_file() {
         let path = Config::dictionary_path().unwrap();
 
         assert_eq!(path.file_name().unwrap(), "dictionary.txt");
-        assert_eq!(
-            path.parent().unwrap().file_name().unwrap(),
-            "harper-desktop"
-        );
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), "nibble");
     }
 }

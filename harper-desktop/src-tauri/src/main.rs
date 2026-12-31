@@ -45,6 +45,8 @@ mod commands;
 pub mod communication;
 pub mod config;
 mod debounce;
+// Kept as it is upstream to make merging easier. Nibble does not run Harper's updater.
+#[allow(dead_code)]
 mod desktop_updater;
 pub mod highlighter;
 pub mod highlighter_service;
@@ -132,6 +134,10 @@ pub fn run_tauri() {
         .build()
         .expect("failed to build config runtime");
 
+    if let Err(error) = Config::adopt_harper_settings() {
+        eprintln!("failed to copy Harper Desktop settings: {error}");
+    }
+
     // Infer
     let is_first_launch = match Config::main_config_exists() {
         Ok(exists) => !exists,
@@ -192,7 +198,6 @@ pub fn run_tauri() {
 
             set_up_tray_menu(app.handle())?;
             warm_app_search_cache(app.handle().clone());
-            desktop_updater::start_auto_updates(app.handle().clone());
 
             if is_first_launch || show_onboarding {
                 windows::show_settings_window(app.handle())?;
@@ -484,11 +489,7 @@ fn integration_callback(
             return false;
         }
         let mut state = state.lock().expect("integration state lock poisoned");
-        if let Some(integration) = state
-            .integrations
-            .iter()
-            .find(|item| item.bundle_id == bundle_id)
-        {
+        if let Some(integration) = Integration::find(&state.integrations, bundle_id) {
             return integration.enabled;
         }
         if !state.auto_enable_new_apps || PlatformBroker::is_harper_desktop(bundle_id) {

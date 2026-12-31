@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::runtime::Runtime as AsyncRuntime;
 
 use crate::highlighter_service::HighlighterService;
-use crate::windows::{open_issue_report, show_editor_window, show_settings_window};
+use crate::windows::{show_editor_window, show_settings_window};
 
 /// Defines the layout of the tray menu.
 fn tray_menu<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Menu<R>> {
@@ -18,7 +18,6 @@ fn tray_menu<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Menu<R>> {
         .text("toggle-service", "Toggle Service")
         .text("open-editor", "Open Editor")
         .text("settings", "Settings")
-        .text("report-issue", "Report Issue")
         .text("quit", "Quit")
         .build()
 }
@@ -30,6 +29,7 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
     let initial_is_running = highlighter_service.is_running();
 
     let tray_icon = TrayIconBuilder::new()
+        .tooltip("Nibble")
         .icon(menu_bar_icon(initial_is_running)?)
         .icon_as_template(cfg!(target_os = "macos"))
         .menu(&tray_menu(app)?)
@@ -52,7 +52,6 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
                     let _ = show_settings_window(app)
                         .inspect_err(|err| error!("Could not open the settings window: {err}"));
                 }
-                "report-issue" => open_issue_report(app),
                 "quit" => app.exit(0),
                 _ => error!("Encountered unexpected event: `{event_id}`"),
             };

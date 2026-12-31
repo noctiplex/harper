@@ -13,6 +13,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
@@ -28,6 +29,15 @@ use windows::core::{PWSTR, Result as WindowsResult};
 use wintheon::file::{IconSize, Priority};
 use wintheon::gather::Gatherer;
 mod automation_service;
+mod diagnostics;
+mod text_range;
+mod typing;
+
+/// How long to wait between readings of the same window.
+///
+/// Every reading searches the app's whole accessibility tree, which costs both Nibble and that app
+/// time. A tenth of a second still feels immediate while typing.
+const READ_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct WindowsBroker {
     service: Arc<Mutex<AutomationService>>,
@@ -35,6 +45,8 @@ pub struct WindowsBroker {
     /// The window the most recent `get_boxes` call read from, so a failed read in a different
     /// window clears that window's lints instead of carrying them over.
     lint_source_window: Option<isize>,
+    /// When the last reading finished.
+    last_read: Option<Instant>,
 }
 
 impl WindowsBroker {
@@ -45,6 +57,7 @@ impl WindowsBroker {
             service: Arc::new(Mutex::new(AutomationService::create_and_start())),
             is_integration_enabled: Box::new(is_integration_enabled),
             lint_source_window: None,
+            last_read: None,
         }
     }
 
@@ -107,7 +120,16 @@ impl OsBroker for WindowsBroker {
         // to an app the user has left, so they are cleared instead.
         let on_failed_read = || window_changed.then(Vec::new);
 
-        let Some(text) = self.service.lock().ok()?.get_text() else {
+        let read_recently = self
+            .last_read
+            .is_some_and(|finished| finished.elapsed() < READ_INTERVAL);
+        if read_recently && !window_changed {
+            return None;
+        }
+
+        let text = self.service.lock().ok()?.get_text();
+        self.last_read = Some(Instant::now());
+        let Some(text) = text else {
             return on_failed_read();
         };
         if text.len() > 16_000 {
@@ -123,6 +145,7 @@ impl OsBroker for WindowsBroker {
         else {
             return on_failed_read();
         };
+        self.last_read = Some(Instant::now());
 
         Some(
             lints

@@ -213,15 +213,10 @@ async fn get_latest_version() -> Result<String, String> {
     DesktopUpdater::latest_version().await
 }
 
+/// Harper's update server would replace Nibble with the official Harper app, so it is never used.
 #[tauri::command]
-async fn update_to_latest<R: Runtime>(
-    app: tauri::AppHandle<R>,
-    updater: State<'_, DesktopUpdater>,
-) -> Result<UpdateResult, String> {
-    updater
-        .update_to_latest(&app, false)
-        .await
-        .ok_or_else(|| "Manual update check was unexpectedly skipped.".into())
+async fn update_to_latest() -> Result<UpdateResult, String> {
+    Err("Nibble does not update itself yet. Install new versions from its GitHub page.".into())
 }
 
 #[tauri::command]
